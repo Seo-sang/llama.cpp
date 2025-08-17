@@ -1,17 +1,24 @@
 #include "common.h"
 #include "llama.h"
+//#include "process.h"
 
+#include <cstring>
+#include <time.h>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <string>
 #include <vector>
+#include <sstream>
+#include <locale>
+#include <codecvt>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>   // For CommandLineToArgvW
 #endif
+
 
 static void print_usage_information(const char * argv0, FILE * stream) {
     fprintf(stream, "usage: %s [options]\n\n", argv0);
@@ -33,11 +40,13 @@ static void print_usage_information(const char * argv0, FILE * stream) {
     fprintf(stream, "    --show-count                         print the total number of tokens.\n");
 }
 
+
 static void llama_log_callback_null(ggml_log_level level, const char * text, void * user_data) {
     (void) level;
     (void) text;
     (void) user_data;
 }
+
 
 static std::string read_prompt_from_file(const char * filepath, bool & success) {
     success = false;
@@ -76,41 +85,10 @@ static std::string read_prompt_from_file(const char * filepath, bool & success) 
 static std::vector<std::string> ingest_args(int raw_argc, char ** raw_argv) {
     std::vector<std::string> argv;
 
-    // Handle Windows, if given non-ASCII arguments.
-    // We convert wchar_t arguments into UTF-8 char* on this platform.
-    // Lets you invoke 'tokenize' on Windows cmd.exe with non-ASCII characters
-    // without throwing tantrums.
-#if defined(_WIN32)
-    int argc;
-    const LPWSTR cmdline_wargv = GetCommandLineW();
-    LPWSTR * wargv = CommandLineToArgvW(cmdline_wargv, &argc);
-
-    // silence unused arg warnings
-    (void) raw_argc;
-    (void) raw_argv;
-
-    for (int i = 0; i < argc; ++i) {
-        int length_needed = WideCharToMultiByte(CP_UTF8, 0, wargv[i], wcslen(wargv[i]), 0, 0, NULL, NULL);
-        char * output_buf = (char *) calloc(length_needed+1, sizeof(char));
-        GGML_ASSERT(output_buf);
-
-        WideCharToMultiByte(CP_UTF8, 0, wargv[i], wcslen(wargv[i]), output_buf, length_needed, NULL, NULL);
-        output_buf[length_needed] = '\0';
-
-        argv.push_back(output_buf);
-        free(output_buf);
-    }
-
-    LocalFree((HLOCAL) wargv);
-#else
     int argc = raw_argc;
     for (int i = 0; i < argc; ++i) {
         argv.push_back(raw_argv[i]);
     }
-#endif
-
-    GGML_ASSERT((unsigned int) argc == argv.size());
-
     return argv;
 }
 
@@ -179,8 +157,11 @@ static void write_utf8_cstr_to_stdout(const char * str, bool & invalid_utf8) {
 #endif
 }
 
-int main(int raw_argc, char ** raw_argv) {
+int main(int raw_argc, char* raw_argv[]) {
+    //int raw_argc = 5;
+    //char* raw_argv[] = {" ", "-m", "/gem5/tests/test-progs/hello/bin/riscv/linux/llama-2-7b-chat.Q4_0.gguf", "-f", "/gem5/tests/test-progs/hello/bin/riscv/linux/prompt.txt"};
     const std::vector<std::string> argv = ingest_args(raw_argc, raw_argv);
+    //const std::vector<std::string> argv = {"", "-m", "llama-2-7b-chat.Q4_0.gguf", "-f", "test.txt"};
     const int argc = argv.size();
 
     if (argc <= 1) {
@@ -227,7 +208,7 @@ int main(int raw_argc, char ** raw_argv) {
             model_path_set = true;
         }
         else if (arg == "--no-bos") {
-            no_bos = true;
+            //no_bos = true;
         }
         else if (arg == "-p" || arg == "--prompt") {
             if (prompt_set) {
@@ -318,6 +299,7 @@ int main(int raw_argc, char ** raw_argv) {
     // Start actually doing the tokenizing stuff.
     //////
 
+
 #ifdef LOG_DISABLE_LOGS
     disable_logging = true;
 #endif
@@ -326,6 +308,8 @@ int main(int raw_argc, char ** raw_argv) {
         llama_log_set(llama_log_callback_null, NULL);
     }
 
+
+    
     llama_backend_init();
 
     llama_model_params model_params = llama_model_default_params();
@@ -342,6 +326,13 @@ int main(int raw_argc, char ** raw_argv) {
         fprintf(stderr, "Error: could not create context.\n");
         return 1;
     }
+    
+    
+    /*
+    struct llama_vocab vocab;
+
+    load_vocab(&vocab);
+    */
 
     // read entire prompt from stdin?
     if (stdin_set) {
@@ -359,10 +350,23 @@ int main(int raw_argc, char ** raw_argv) {
 
     const bool model_wants_add_bos = llama_should_add_bos_token(model);
     const bool add_bos = model_wants_add_bos && !no_bos;
+//    const bool add_bos = true;
+
+    //printf("add_bos: %d\n", add_bos);
+
+    clock_t token_start = clock();
+
 
     std::vector<llama_token> tokens;
-    tokens = ::llama_tokenize(model, prompt, add_bos, true);
+    tokens = ::llama_tokenize(model, prompt, add_bos, false);
 
+    //tokens = llama_tokenize_internal(vocab, prompt, add_bos, true);
+
+    //write_vocab(model);
+
+    clock_t token_end = clock();
+    printf("Total time: %lf\n", (double)(token_end - token_start) / CLOCKS_PER_SEC);
+    
     if (printing_ids) {
         printf("[");
     }
@@ -385,6 +389,8 @@ int main(int raw_argc, char ** raw_argv) {
         }
     }
 
+    
+
     if (printing_ids) {
         printf("]\n");
     }
@@ -392,9 +398,12 @@ int main(int raw_argc, char ** raw_argv) {
     if (show_token_count) {
         printf("Total number of tokens: %ld\n", tokens.size());
     }
+
     // silence valgrind
-    llama_free(ctx);
-    llama_free_model(model);
+    
+    
+   llama_free(ctx);
+   llama_free_model(model);
 
     return 0;
 }

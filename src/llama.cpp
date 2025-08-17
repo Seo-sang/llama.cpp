@@ -1,4 +1,8 @@
 #define LLAMA_API_INTERNAL
+
+#include <time.h>
+#include <iostream>
+
 #include "llama.h"
 
 #include "unicode.h"
@@ -15196,6 +15200,8 @@ static_assert(std::is_trivially_copyable<llm_symbol>::value, "llm_symbol is not 
 // original implementation:
 // https://github.com/ggerganov/llama.cpp/commit/074bea2eb1f1349a0118239c4152914aecaa1be4
 
+
+
 struct llm_bigram_spm {
     struct comparator {
         bool operator()(llm_bigram_spm & l, llm_bigram_spm & r) {
@@ -15210,19 +15216,61 @@ struct llm_bigram_spm {
     size_t size;
 };
 
+
 struct llm_tokenizer_spm {
     llm_tokenizer_spm(const llama_vocab & vocab) : vocab(vocab) {}
 
+    /*
+    struct token_data {
+        token text;
+        float score;
+        tattr attr;
+    };
+
+    enum llama_vocab_type     type     = LLAMA_VOCAB_TYPE_SPM;
+    enum llama_vocab_pre_type type_pre = LLAMA_VOCAB_PRE_TYPE_DEFAULT;
+
+    int max_token_len = 0; // used for optimizing longest token search
+
+    std::unordered_map<token, id> token_to_id;
+    std::vector<token_data>       id_to_token;
+    */
+    void store_model() {
+        std::ofstream fout("token_priority.model");
+
+        for(llama_vocab::token_data elem : vocab.id_to_token) {
+            fout << elem.text << ' ' << elem.score << '\n';
+        }
+    }
+
     void tokenize(const std::string & text, std::vector<llama_vocab::id> & output) {
+
+        //file
+        std::ofstream wikifile("wiki_result.txt", std::ios::app);
+
+        if(!wikifile.is_open()) {
+            std::cerr << "파일 열 수 없음\n" << std::endl;
+            return;
+        }
+
+
+        clock_t tokenize_start = clock();
         // split string into utf8 chars
         int index = 0;
         size_t offs = 0;
+        int queue_maxsize = 0;
+
+        //store_model();
+        //
+        //'_'의 경우 size가 3임
+        //utf8로 char를 나눠서 symbol로 표현
+
         while (offs < text.size()) {
             llm_symbol sym;
-            size_t len = utf8_len(text[offs]);
+            size_t len = utf8_len(text[offs]); //utf-8 표현에서의 길이 계산(앞 4bit로 판단 가능)
             sym.text = text.c_str() + offs;
             sym.n = std::min(len, text.size() - offs);
-            offs += sym.n;
+            offs += sym.n; //다음 offset 변경
             sym.prev = index - 1;
             sym.next = offs == text.size() ? -1 : index + 1;
             index++;
@@ -15234,19 +15282,32 @@ struct llm_tokenizer_spm {
             try_add_bigram(i - 1, i);
         }
 
+        queue_maxsize = std::max(queue_maxsize, (int)work_queue.size());
+
+        //work queue에 bigram token들을 넣음
+
         // keep substituting the highest frequency pairs for as long as we can.
         while (!work_queue.empty()) {
-            auto bigram = work_queue.top();
+            auto bigram = work_queue.top(); //score가 낮은 것부터 먼저 뽑음
             work_queue.pop();
 
             auto & left_sym = symbols[bigram.left];
             auto & right_sym = symbols[bigram.right];
-
+    
+            /*
+            printf("---------------------Merge check---------------------\n");
+            printf("%s, %s -> ", std::string(left_sym.text, left_sym.n).c_str(), std::string(right_sym.text, right_sym.n).c_str());
+            */
             // if one of the symbols already got merged, skip it.
             if (left_sym.n == 0 || right_sym.n == 0 ||
                 left_sym.n + right_sym.n != bigram.size) {
                 continue;
             }
+            /*
+            printf("%s\n", std::string(left_sym.text, left_sym.n + right_sym.n).c_str());
+            printf("-----------------------------------------------------\n");
+            */
+
 
             // merge the right sym into the left one
             left_sym.n += right_sym.n;
@@ -15263,12 +15324,35 @@ struct llm_tokenizer_spm {
             // find more substitutions
             try_add_bigram(left_sym.prev, bigram.left);
             try_add_bigram(bigram.left, left_sym.next);
+            queue_maxsize = std::max(queue_maxsize, (int)work_queue.size());
         }
 
         for (int i = 0; i != -1; i = symbols[i].next) {
             auto & symbol = symbols[i];
             resegment(symbol, output);
         }
+        
+        clock_t tokenize_end = clock();
+        printf("tokenizer time: %lf\n", (double)(tokenize_end - tokenize_start) / CLOCKS_PER_SEC);
+        /*
+        printf("-------output---------\n");
+        for(int a : output) {
+            printf("%d : %s\n", a, vocab.id_to_token[a].text.c_str());
+        }
+        printf("\n");
+        printf("----------------------\n");
+        */
+        printf("number of tokens: %ld\n", output.size());
+        printf("Priority queue max size: %d\n", queue_maxsize);
+        
+
+        printf("hash time: %lf\n", hash_time / CLOCKS_PER_SEC);
+        printf("pq push time: %lf\n", push_time / CLOCKS_PER_SEC);
+        wikifile << output.size() << ' ';
+        wikifile << queue_maxsize << ' ';
+        wikifile << (double)(tokenize_end - tokenize_start) / CLOCKS_PER_SEC << ' ';
+        wikifile << hash_time / CLOCKS_PER_SEC << ' ';
+        wikifile << push_time / CLOCKS_PER_SEC << '\n';
     }
 
 private:
@@ -15284,16 +15368,20 @@ private:
 
         const auto p = rev_merge.find(text);
 
-        if (p == rev_merge.end()) {
+        if (p == rev_merge.end()) { //vocab에 없는데 merge된 것도 아닌 경우 여러 char로 이루어진 symbol임
             // output any symbols that did not form tokens as bytes.
             output.reserve(output.size() + symbol.n);
             for (int j = 0; j < (int)symbol.n; ++j) {
-                llama_vocab::id token_id = llama_byte_to_token(vocab, symbol.text[j]);
+                llama_vocab::id token_id = llama_byte_to_token(vocab, symbol.text[j]); //
                 output.push_back(token_id);
             }
             return;
         }
 
+        //merge된 것인데 vocab에 없는 경우
+        //vocab에 있을 경우만 merge되는데
+        //실행되나?
+        printf("**********resegment recursive**********\n");
         resegment(symbols[p->second.first],  output);
         resegment(symbols[p->second.second], output);
     }
@@ -15303,17 +15391,22 @@ private:
             return;
         }
 
-        const std::string text = std::string(symbols[left].text, symbols[left].n + symbols[right].n);
-        auto token = vocab.token_to_id.find(text);
+        const std::string text = std::string(symbols[left].text, symbols[left].n + symbols[right].n); //2개의 char를 이어붙여서 text 생성
 
-        if (token == vocab.token_to_id.end()) {
+        clock_t hash_start = clock();
+        auto token = vocab.token_to_id.find(text); //vocab에 text가 있는지 확인
+        clock_t hash_end = clock();
+
+        hash_time += (double)(hash_end - hash_start);
+
+        if (token == vocab.token_to_id.end()) { //없으면 리턴
             return;
         }
 
-        if (static_cast<size_t>((*token).second) >= vocab.id_to_token.size()) {
+        if (static_cast<size_t>((*token).second) >= vocab.id_to_token.size()) { //위치가 vocab 크기를 넘어가도 리턴
             return;
         }
-
+        
         const auto & tok_data = vocab.id_to_token[(*token).second];
 
         llm_bigram_spm bigram;
@@ -15322,18 +15415,28 @@ private:
         bigram.score = tok_data.score;
         bigram.size  = text.size();
 
+        clock_t push_start = clock();
         work_queue.push(bigram);
+        clock_t push_end = clock();
+        
+        push_time += (double)(push_end - push_start);
+        // printf("score: %f, pos: %d\n", bigram.score, bigram.left);
 
         // Do we need to support is_unused?
-        rev_merge[text] = std::make_pair(left, right);
+        rev_merge[text] = std::make_pair(left, right); //bigram으로 merge 여부 확인
     }
 
     const llama_vocab & vocab;
 
     std::vector<llm_symbol> symbols;
+
+
     llm_bigram_spm::queue work_queue;
 
     std::map<std::string, std::pair<int, int>> rev_merge;
+
+    double hash_time = 0;
+    double push_time = 0;
 };
 
 // BPE tokenizer
@@ -15373,12 +15476,14 @@ struct llm_tokenizer_bpe {
                 break;
             case LLAMA_VOCAB_PRE_TYPE_DBRX:
             case LLAMA_VOCAB_PRE_TYPE_SMAUG:
+                printf("---------Llama3 tokenizer---------\n");
                 regex_exprs = {
                     // same as llama3
                     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
                 };
                 break;
             case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM:
+            printf("---------deepseek tokenizer---------\n");
                 regex_exprs = {
                     "[\r\n]",
                     "\\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+",
@@ -15389,6 +15494,7 @@ struct llm_tokenizer_bpe {
                 };
                 break;
             case LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_CODER:
+            printf("---------deepseek tokenizer---------\n");
                 regex_exprs = {
                     "[\r\n]",
                     "\\s?\\p{L}+",
@@ -15398,6 +15504,7 @@ struct llm_tokenizer_bpe {
                 };
                 break;
             case LLAMA_VOCAB_PRE_TYPE_FALCON:
+            printf("---------falcon tokenizer---------\n");
                 regex_exprs = {
                     "[\\p{P}\\$\\+<=>\\^~\\|`]+",
                     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
@@ -15426,6 +15533,7 @@ struct llm_tokenizer_bpe {
             case LLAMA_VOCAB_PRE_TYPE_GPT2:
             case LLAMA_VOCAB_PRE_TYPE_OLMO:
             case LLAMA_VOCAB_PRE_TYPE_JAIS:
+            printf("---------gpt2 tokenizer---------\n");
                 regex_exprs = {
                     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)",
                 };
@@ -15455,6 +15563,7 @@ struct llm_tokenizer_bpe {
                 };
                 break;
             default:
+                printf("---------default tokenizer---------\n");
                 // default regex for BPE tokenization pre-processing
                 regex_exprs = {
                     "[\\p{P}\\$\\+<=>\\^~\\|]+",
@@ -15505,11 +15614,15 @@ struct llm_tokenizer_bpe {
 
     void tokenize(const std::string & text, std::vector<llama_vocab::id> & output) {
         int final_prev_index = -1;
-
+        clock_t regex_start = clock();
+        
         const auto word_collection = unicode_regex_split(text, regex_exprs);
+        
+        clock_t regex_end = clock();
 
         symbols_final.clear();
 
+        clock_t token_start = clock();
         for (auto & word : word_collection) {
             work_queue = llm_bigram_bpe::queue();
             symbols.clear();
@@ -15607,6 +15720,11 @@ struct llm_tokenizer_bpe {
                 }
             }
         }
+        
+        clock_t token_end = clock();
+
+        std::cout << "regex time: " << regex_end - regex_start << std::endl;
+        std::cout << "token time: " << token_end - token_start << std::endl;
     }
 
 private:
@@ -16283,18 +16401,211 @@ static void tokenizer_st_partition(const llama_vocab & vocab, std::forward_list<
     }
 }
 
+
+void store_specials(const llama_vocab &vocab) {
+    std::ofstream fout;
+    fout.open("llama3_special_tokens.txt");
+    
+    fout << vocab.type << '\n';
+    fout << vocab.type_pre << '\n';
+    fout << vocab.max_token_len << '\n';
+
+    //default special tokens
+    fout << vocab.special_bos_id << '\n';
+    fout << vocab.special_eos_id << '\n';
+    fout << vocab.special_unk_id << '\n';
+    fout << vocab.special_sep_id << '\n';
+    fout << vocab.special_pad_id << '\n';
+    fout << vocab.special_cls_id << '\n';
+    fout << vocab.special_mask_id << '\n';
+    fout << vocab.linefeed_id << '\n';
+    fout << vocab.special_prefix_id << '\n';
+    fout << vocab.special_suffix_id << '\n';
+    fout << vocab.special_middle_id << '\n';
+    fout << vocab.special_eot_id << '\n';
+
+    //flags
+    fout << vocab.tokenizer_add_space_prefix << '\n';
+    fout << vocab.tokenizer_add_bos << '\n';
+    fout << vocab.tokenizer_add_eos << '\n';
+    fout << vocab.tokenizer_ignore_merges << '\n';
+    fout << vocab.tokenizer_clean_spaces << '\n';
+    fout << vocab.tokenizer_remove_extra_whitespaces << '\n';
+    fout << vocab.tokenizer_escape_whitespaces << '\n';
+    fout << vocab.tokenizer_treat_whitespace_as_suffix << '\n';
+
+    fout.close();
+}
+
+void store_token_to_id(const llama_vocab &vocab) {
+
+    std::ofstream fout;
+    fout.open("llama3_token_to_id.txt");
+
+    //store total size
+    fout << vocab.token_to_id.size() << '\n';
+
+    for(auto it = vocab.token_to_id.begin(); it != vocab.token_to_id.end(); it++) {
+        int len = it->first.size();
+        fout << len << ' ';
+        fout.write(it->first.c_str(), len);
+        fout << ' ';
+        fout << it->second << '\n';
+    }
+
+    fout.close();
+}
+
+void store_id_to_token(const llama_vocab &vocab) {
+    std::ofstream fout;
+    fout.open("llama3_id_to_token.txt");
+    
+    //store total size
+    fout << vocab.id_to_token.size() << '\n';
+
+    for(auto it = vocab.id_to_token.begin(); it != vocab.id_to_token.end(); it++) {
+        //store text;
+        int len = it->text.size();
+        fout << len << ' ';
+        fout.write(it->text.c_str(), len);
+        fout << ' ';
+
+        //store score
+        fout << it->score << ' ';
+        //store attr
+        fout << it->attr << '\n';
+    }
+
+    fout.close();
+}
+
+void store_cache_special_tokens(const llama_vocab &vocab) {
+    
+    std::ofstream fout;
+    fout.open("llama3_cache_special_tokens.txt");
+
+    //store total size
+    fout << vocab.cache_special_tokens.size() << '\n';
+
+    for(auto it = vocab.cache_special_tokens.begin(); it != vocab.cache_special_tokens.end(); it++) {
+        fout << *it << '\n';
+    }
+
+    fout.close();
+}
+
+//<0x**> 포맷으로 저장
+void store_cache_token_to_piece(const llama_vocab &vocab) {
+    
+    std::ofstream fout;
+    fout.open("llama3_cache_token_to_piece.txt");
+
+    //total size store
+    fout << vocab.cache_token_to_piece.size() << '\n';
+
+    for(auto it = vocab.cache_token_to_piece.begin(); it != vocab.cache_token_to_piece.end(); it++) {
+        int len = it->size();
+        std::string str;
+        if(len == 1 && (0 <= (*it)[0] && (*it)[0] <= 0xff)) {
+            len = 6;
+            fout << len << ' ';
+
+            std::string str = "<0x" + *it + ">";
+            fout.write(it->c_str(), len);
+        }
+        else {
+            fout << len << ' ';
+            fout.write(it->c_str(), len);
+        }
+        fout << '\n';
+    }
+
+    fout.close();
+}
+
+void store_bpe_ranks(const llama_vocab &vocab) {
+    
+    std::ofstream fout;
+    fout.open("llama3_bpe_ranks.txt");
+
+    //total size store
+    fout << vocab.bpe_ranks.size() << '\n';
+
+    for(auto it = vocab.bpe_ranks.begin(); it != vocab.bpe_ranks.end(); it++) {
+        //first string store
+        int len = it->first.first.size();
+        fout << len << ' ';
+        fout.write(it->first.first.c_str(), len);
+        fout << ' ';
+        //second string store
+        len = it->first.second.size();
+        fout << len << ' ';
+        fout.write(it->first.second.c_str(), len);
+        //store num
+        fout << it->second << '\n';
+    }
+
+    fout.close();
+}
+
+void store_precompiled_charsmap(const llama_vocab &vocab) {
+    
+    std::ofstream fout;
+    fout.open("llama3_precompiled_charsmap.txt");
+
+    //total size store
+    fout << vocab.precompiled_charsmap.size() << '\n';
+
+
+    for(auto it = vocab.precompiled_charsmap.begin(); it != vocab.precompiled_charsmap.end(); it++) {
+        fout << *it << '\n';
+    }
+
+    fout.close();
+}
+
+void store_vocab(const llama_vocab &vocab) {
+    store_specials(vocab);
+    //store_token_to_id(vocab);
+    store_id_to_token(vocab);
+    store_cache_special_tokens(vocab);
+    store_cache_token_to_piece(vocab);
+    store_bpe_ranks(vocab);
+    store_precompiled_charsmap(vocab);
+}
+
+
+
 static std::vector<llama_vocab::id> llama_tokenize_internal(const llama_vocab & vocab, std::string raw_text, bool add_special, bool parse_special) {
+
+    //store_vocab(vocab);
+
     std::vector<llama_vocab::id> output;
     std::forward_list<fragment_buffer_variant> fragment_buffer;
 
+    //초기 fragment_buffer는 입력 sentence
     if (!raw_text.empty()) {
         fragment_buffer.emplace_front(raw_text, 0, raw_text.length());
         if (parse_special) tokenizer_st_partition(vocab, fragment_buffer);
     }
+    
+    /*
+    printf("---------fragment_buffer---------\n");
+    for(const auto & it : fragment_buffer) {
+        printf("str: %s\n", it.raw_text.c_str());
+    }
+    printf("--------------------------------\n");
+    printf("---------id to token------------\n");
+    for(int i = 0; i < vocab.id_to_token.size(); i++) {
+        printf("%d : %s\n", i, vocab.id_to_token[i].text.c_str());
+    }
+    printf("--------------------------------\n");
+    */
 
     switch (vocab.type) {
         case LLAMA_VOCAB_TYPE_SPM:
             {
+                printf("tokenizer: SPM\n");
                 // OG tokenizer behavior:
                 //
                 // tokenizer.encode('', add_special_tokens=True)  returns [1]
@@ -16309,7 +16620,11 @@ static std::vector<llama_vocab::id> llama_tokenize_internal(const llama_vocab & 
                 }
 
                 for (const auto & fragment : fragment_buffer) {
+                    printf("--------------------\n");
+                    printf("fragment: %s\n", fragment.raw_text.c_str());
+
                     if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_RAW_TEXT) {
+                        printf("type: raw_text\n");
                         auto raw_text = fragment.raw_text.substr(fragment.offset, fragment.length);
 
                         // prefix with space if previous is special
@@ -16321,10 +16636,13 @@ static std::vector<llama_vocab::id> llama_tokenize_internal(const llama_vocab & 
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", raw_text.length(), fragment.offset, fragment.length, raw_text.c_str());
 #endif
                         llm_tokenizer_spm tokenizer(vocab);
-                        llama_escape_whitespace(raw_text);
+                        llama_escape_whitespace(raw_text); //whitespace -> '_'(under score, visible space)로 변경
+                          //printf("raw_text: %s\n", raw_text.c_str());
+
                         tokenizer.tokenize(raw_text, output);
                         is_prev_special = false;
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
+                        printf("type: token\n");
                         output.push_back(fragment.token);
                         is_prev_special = true;
                     }
@@ -16344,6 +16662,7 @@ static std::vector<llama_vocab::id> llama_tokenize_internal(const llama_vocab & 
             } break;
         case LLAMA_VOCAB_TYPE_BPE:
             {
+                printf("tokenizer: BPE\n");
                 llm_tokenizer_bpe tokenizer(vocab);
 
                 if (add_special) {
@@ -16369,6 +16688,7 @@ static std::vector<llama_vocab::id> llama_tokenize_internal(const llama_vocab & 
             } break;
         case LLAMA_VOCAB_TYPE_WPM:
             {
+                printf("tokenizer: WPM\n");
                 if (add_special) {
                     GGML_ASSERT(vocab.special_cls_id != -1);
                     output.push_back(vocab.special_cls_id);
@@ -16396,6 +16716,7 @@ static std::vector<llama_vocab::id> llama_tokenize_internal(const llama_vocab & 
             } break;
         case LLAMA_VOCAB_TYPE_UGM:
             {
+                printf("tokenizer: UGM\n");
                 llm_tokenizer_ugm tokenizer(vocab);
 
                 if (add_special && vocab.tokenizer_add_bos != 0) {

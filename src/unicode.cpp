@@ -665,6 +665,15 @@ std::vector<std::string> unicode_regex_split(const std::string & text, const std
     }
 
     const auto cpts = unicode_cpts_from_utf8(text);
+    /*
+    printf("---------cpts start--------\n");
+    for(auto it: cpts) {
+        printf("cpt: %#x\n", it);
+    }
+    printf("---------cpts end--------\n");
+    */
+    if(need_collapse) printf("need collapse!!!\n");
+    else printf("don't need collapse!!!\n");
 
     // generate a "collapsed" representation of the text, where all codepoints are replaced by a single byte
     // ref: https://github.com/ggerganov/llama.cpp/pull/6920#issuecomment-2081479935

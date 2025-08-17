@@ -55,8 +55,10 @@ static void batch_decode(llama_context * ctx, llama_batch & batch, float * outpu
 }
 
 int main(int argc, char ** argv) {
+    printf("**************embedding.cpp starts**************\n");
     gpt_params params;
 
+    //parameter 추출
     if (!gpt_params_parse(argc, argv, params)) {
         gpt_params_print_usage(argc, argv, params);
         return 1;
@@ -111,6 +113,7 @@ int main(int argc, char ** argv) {
 
     // split the prompt into lines
     std::vector<std::string> prompts = split_lines(params.prompt, params.embd_sep);
+    printf("-----------prompts size : %ld-----------\n", prompts.size());
 
     // max batch size
     const uint64_t n_batch = params.n_batch;
